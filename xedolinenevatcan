@@ -1,0 +1,895 @@
+from machine import Pin, PWM, I2C, time_pulse_us
+import time
+import struct
+
+# =====================================================
+#  XE DÒ LINE + NÉ VẬT CẢN + ENCODER (ESP32 + MicroPython)
+#
+#  - Dò line bằng PID + tốc độ thích nghi (giữ nguyên bản trước),
+#    nhưng chỉ dùng 3 cảm biến line.
+#  - Quy tắc lái: mắt GIỮA (D34) thấy line -> chạy thẳng (không cần cả 3 mắt
+#    cùng thấy, mắt trái/phải thấy thêm cũng không bẻ lái). Chỉ khi mắt giữa
+#    mất line mới bẻ về phía mắt trái hoặc phải đang thấy line.
+#  - Kết hợp 2 encoder (D17, D16) để cân bằng tốc độ 2 bánh khi chạy thẳng
+#    trên line, giúp xe bám vạch êm và không bị lệch hướng.
+#  - Cảm biến siêu âm gắn trên servo, lúc dò line servo ở 90° (nhìn thẳng).
+#  - Gặp vật cản: dừng -> servo quét phải (0°) và trái (180°)
+#    -> chọn bên thoáng hơn -> đi vòng qua vật cản
+#    -> đi ngang về phía line cho tới khi thấy line -> quay lại hướng cũ
+#    -> dò line tiếp.
+#
+#  Sơ đồ chân:
+#    Động cơ : IN1=27  IN2=26  IN3=25  IN4=33  ENA=14  ENB=13
+#    Encoder : Trái = D17 (TX2), Phải = D16 (RX2)
+#    Line    : VN (GPIO39) = trái, D34 = giữa, D35 = phải
+#    Servo   : D4
+#    Siêu âm : TRIG = D21, ECHO = D22
+#    MPU6050 : SCL = D18, SDA = D19 (gắn dựng đứng, địa chỉ I2C 0x68)
+#    OLED    : SDA = D23, SCL = D32 (SSD1306, bus I2C riêng, địa chỉ 0x3C)
+#              Cần thư viện ssd1306.py (Thonny: Tools > Manage packages > micropython-ssd1306)
+#
+#  MPU6050 dùng để:
+#    - Quay tại chỗ đúng góc (90°) bằng gyro, thay cho quay theo thời gian TURN_90_MS
+#    - Giữ xe đi thẳng (giữ hướng) trong các đoạn đi vòng vật cản
+#  Trục quay (yaw) và chiều quay được TỰ NHẬN từ hướng trọng lực khi khởi động,
+#  nên cắm dựng đứng kiểu nào cũng được (miễn là cố định chắc chắn trên xe).
+#
+#  Cách chỉnh (làm theo thứ tự):
+#   1. MODE = "TEST_SENSOR": xe đứng yên, in khoảng cách khi servo quay
+#      0° / 90° / 180°, trạng thái 3 mắt line và số xung 2 encoder.
+#   2. MODE = "TEST_TURN": xe quay trái 90° rồi phải 90° liên tục.
+#      Chỉnh TURN_90_MS (và TURN_SPEED) tới khi xe quay đúng 90°.
+#   3. MODE = "RUN": chạy thật. Đặt vật cản trên line rồi chỉnh:
+#        - xe quẹt vào vật cản khi đi vòng -> tăng PASS_EXTRA_MS
+#        - xe đi vòng quá xa              -> giảm PASS_EXTRA_MS
+#        - xe né sớm/muộn quá             -> chỉnh OBSTACLE_DIST
+#   4. Phần dò line: chỉnh như bản PID cũ (mỗi lần đổi 1 thông số).
+#      Chỉ có 3 mắt nên độ phân giải kém hơn 5 mắt: nếu xe lắc ở đường
+#      thẳng hoặc văng ở cua, hãy giảm FAST_SPEED / KP trước.
+# =====================================================
+
+MODE = "RUN"         # "RUN" | "TEST_SENSOR" | "TEST_TURN" | "TEST_MPU"
+
+# ---------- THÔNG SỐ TỐC ĐỘ (DÒ LINE) ----------
+FAST_SPEED = 600     # Tốc độ trên đường thẳng (0 - 1023)
+SLOW_SPEED = 380     # Tốc độ tối thiểu khi vào cua gắt
+MAX_SPEED = 1023     # Giới hạn PWM tối đa cho mỗi bánh
+ACCEL = 6            # Mỗi vòng lặp được tăng tối đa bấy nhiêu PWM (tăng tốc êm)
+DECEL = 40           # Mỗi vòng lặp được giảm tối đa bấy nhiêu PWM (vào cua nhanh)
+
+# ---------- THÔNG SỐ PID ----------
+KP = 130.0           # Tỉ lệ: phản ứng theo độ lệch hiện tại
+KI = 0.0             # Tích phân: sửa lệch kéo dài (thường để 0)
+KD = 1.5             # Vi phân: chống lắc
+D_FILTER = 0.6       # Lọc nhiễu cho KD (0 = không lọc, gần 1 = lọc mạnh)
+I_MAX = 5.0          # Giới hạn thành phần tích phân (chống tràn)
+
+SEARCH_SPEED = 350   # Tốc độ khi mất line và đang dò tìm lại
+
+# ---------- RẼ GẮT: 1 BÁNH TIẾN, 1 BÁNH LÙI ----------
+PIVOT_TURN = True    # False = tắt, rẽ như bản cũ (cả 2 bánh luôn tiến)
+PIVOT_ERR = 2.0      # |sai số| >= mức này mới rẽ kiểu xoay (2.0 = chỉ mắt ngoài cùng thấy line)
+PIVOT_OUTER = 550    # PWM bánh ngoài (tiến) khi xoay
+PIVOT_INNER = 300    # PWM bánh trong (LÙI) khi xoay. Xe xoay quá gắt/văng line -> giảm; xoay yếu -> tăng
+STEER = 1            # Đổi thành -1 nếu xe bẻ ngược hướng, rời khỏi line
+LOOP_DELAY = 0.01    # Chu kỳ vòng lặp (giây)
+DEBUG = False        # True để in error/speed/correction/encoder (mỗi 100 ms)
+
+# ---------- THÔNG SỐ NÉ VẬT CẢN ----------
+OBSTACLE_DIST = 18   # cm: vật cản gần hơn mức này thì dừng và né
+MIN_SIDE_CLEAR = 25  # cm: bên nào quét được xa hơn mức này mới coi là "thoáng"
+SIDE_SEEN_DIST = 30  # cm: khi đi vòng, gần hơn mức này = "đang thấy vật cản bên hông"
+FAR_CM = 200         # cm: không nhận được tiếng vọng = coi như rất xa
+PING_PERIOD_MS = 60  # Chu kỳ đo siêu âm khi đang dò line (HC-SR04 nên >= 60 ms)
+
+DETOUR_SPEED = 450   # Tốc độ khi đi vòng qua vật cản
+TURN_SPEED = 600     # Tốc độ quay tại chỗ
+TURN_90_MS = 420     # Thời gian quay tại chỗ để được 90° (PHẢI chỉnh bằng TEST_TURN)
+PASS_EXTRA_MS = 500  # Chạy thêm sau khi cảm biến hết thấy vật cản (chừa chỗ cho thân xe)
+LEG_TIMEOUT_MS = 3000     # Mỗi đoạn đi vòng tối đa bấy nhiêu ms (phòng khi không thấy vật cản)
+RETURN_TIMEOUT_MS = 5000  # Đi ngang tìm line tối đa bấy nhiêu ms
+REALIGN_BLIND = 0.5  # Phần thời gian quay "mù" khi quay lại hướng line (so với TURN_90_MS)
+
+# ---------- THÔNG SỐ OLED ----------
+USE_OLED = True        # False = tắt OLED
+OLED_SDA = 23
+OLED_SCL = 32
+OLED_ADDR = 0x3C       # đa số module OLED là 0x3C (một số là 0x3D)
+OLED_W = 128
+OLED_H = 64            # 64 hoặc 32 tùy loại màn hình
+OLED_ROTATE = False    # True = xoay cả màn hình 180° (chữ cũng bị lật)
+OLED_MIRROR_SENSORS = True  # True = đảo trái/phải hàng ô cảm biến (chữ giữ nguyên)
+OLED_PERIOD_MS = 400   # Chu kỳ làm mới trong lúc dò line (mỗi lần vẽ chặn xe ~25 ms nên đừng đặt quá nhỏ)
+
+# ---------- THÔNG SỐ MPU6050 ----------
+MPU_SCL = 18
+MPU_SDA = 19
+MPU_ADDR = 0x68        # 0x69 nếu chân AD0 nối 3V3
+USE_MPU = True         # False = tắt MPU, xe quay theo thời gian như bản cũ
+GYRO_SIGN = 1          # Đổi thành -1 nếu TEST_MPU cho thấy quay TRÁI mà heading GIẢM
+GYRO_DEADBAND = 0.3    # độ/giây: tốc độ quay nhỏ hơn mức này coi là nhiễu (chống trôi)
+GYRO_LSB = 65.5        # thang đo +-500 độ/giây
+
+TURN_TOL = 2.0         # độ: sai số góc chấp nhận được khi quay
+TURN_SLOW_ZONE = 30.0  # độ: còn cách đích ít hơn mức này thì quay chậm lại
+TURN_SLOW_SPEED = 420  # PWM khi quay chậm gần đích (tăng nếu xe không nhúc nhích)
+TURN_TIMEOUT_MS = 2500 # quay quá lâu không tới góc thì bỏ cuộc (phòng kẹt bánh)
+
+HEADING_KP = 8.0       # PWM bù cho mỗi độ lệch hướng khi đi thẳng
+HEADING_TRIM_MAX = 100 # giới hạn PWM bù tối đa
+
+# ---------- CHÂN ĐỘNG CƠ (giữ nguyên như code cũ) ----------
+in1 = Pin(27, Pin.OUT)
+in2 = Pin(26, Pin.OUT)
+in3 = Pin(25, Pin.OUT)
+in4 = Pin(33, Pin.OUT)
+
+enA = PWM(Pin(14), freq=1000)
+enB = PWM(Pin(13), freq=1000)
+
+# ---------- ENCODER (2 BÁNH: GPIO 17 & GPIO 16) ----------
+ENC_LEFT_PIN = 17       # Encoder bánh trái (động cơ A)
+ENC_RIGHT_PIN = 16      # Encoder bánh phải (động cơ B)
+ENC_DEBOUNCE_US = 500   # Lọc nhiễu xung < 0.5 ms từ động cơ
+ENC_SYNC_KP = 12.0      # Hệ số bù PWM giữ 2 bánh thẳng đều khi mắt giữa bám line
+ENC_TRIM_MAX = 80       # Giới hạn mức bù PWM tối đa từ encoder
+
+enc_left = 0
+enc_right = 0
+_last_enc_l_us = 0
+_last_enc_r_us = 0
+
+
+def _on_enc_left(pin):
+    global enc_left, _last_enc_l_us
+    now = time.ticks_us()
+    if time.ticks_diff(now, _last_enc_l_us) >= ENC_DEBOUNCE_US:
+        enc_left += 1
+        _last_enc_l_us = now
+
+
+def _on_enc_right(pin):
+    global enc_right, _last_enc_r_us
+    now = time.ticks_us()
+    if time.ticks_diff(now, _last_enc_r_us) >= ENC_DEBOUNCE_US:
+        enc_right += 1
+        _last_enc_r_us = now
+
+
+enc_left_pin = Pin(ENC_LEFT_PIN, Pin.IN, Pin.PULL_UP)
+enc_right_pin = Pin(ENC_RIGHT_PIN, Pin.IN, Pin.PULL_UP)
+enc_left_pin.irq(trigger=Pin.IRQ_RISING, handler=_on_enc_left)
+enc_right_pin.irq(trigger=Pin.IRQ_RISING, handler=_on_enc_right)
+
+
+def reset_encoders():
+    """Đặt bộ đếm xung 2 encoder về 0."""
+    global enc_left, enc_right
+    enc_left = 0
+    enc_right = 0
+
+
+def get_encoders():
+    """Trả về tuple (xung_trái, xung_phải)."""
+    return enc_left, enc_right
+
+
+# ---------- CẢM BIẾN LINE (3 mắt) ----------
+LEFT_S = Pin(39, Pin.IN)    # VN  : mắt trái
+MID_S = Pin(34, Pin.IN)     # D34 : mắt giữa
+RIGHT_S = Pin(35, Pin.IN)   # D35 : mắt phải
+
+# Thứ tự từ TRÁI sang PHẢI, kèm trọng số vị trí.
+# Trọng số dương = line lệch về phía cảm biến trái.
+# Dùng 2 / 0 / -2 để thang sai số vẫn là +-2 như bản 5 mắt -> giữ được KP, KD cũ.
+# (Nếu bạn lắp ngược trái/phải thì đổi chỗ LEFT_S và RIGHT_S ở dòng dưới.)
+SENSORS = (LEFT_S, MID_S, RIGHT_S)
+WEIGHTS = (2, 0, -2)
+LINE = 1             # Giá trị cảm biến trả về khi thấy line
+MAX_ERR = max(abs(w) for w in WEIGHTS)   # Độ lệch lớn nhất có thể đọc được
+
+# ---------- SERVO + SIÊU ÂM ----------
+SERVO_RIGHT = 0      # Góc servo nhìn sang PHẢI xe
+SERVO_CENTER = 90    # Góc servo nhìn thẳng
+SERVO_LEFT = 180     # Góc servo nhìn sang TRÁI xe (nếu servo quay ngược thì đổi 2 số này)
+SERVO_MIN_US = 500   # Độ rộng xung ứng với 0°   (SG90 thường 500 - 2500 us)
+SERVO_MAX_US = 2500  # Độ rộng xung ứng với 180°
+SERVO_TURN_MS = 400  # Thời gian chờ servo quay 90°
+SERVO_SWEEP_MS = 700 # Thời gian chờ servo quay 180°
+
+servo = PWM(Pin(4), freq=50)
+HAS_U16 = hasattr(servo, "duty_u16")
+
+trig = Pin(21, Pin.OUT)
+echo = Pin(22, Pin.IN)
+trig.value(0)
+
+
+def servo_write(angle):
+    angle = max(0, min(180, angle))
+    pulse = SERVO_MIN_US + (SERVO_MAX_US - SERVO_MIN_US) * angle / 180
+    if HAS_U16:
+        servo.duty_u16(int(pulse * 65535 / 20000))
+    else:
+        servo.duty(int(pulse * 1023 / 20000))
+
+
+def servo_off():
+    if HAS_U16:
+        servo.duty_u16(0)
+    else:
+        servo.duty(0)
+
+
+def servo_move(angle, wait_ms):
+    servo_write(angle)
+    time.sleep_ms(wait_ms)
+
+
+servo_write(SERVO_CENTER)
+
+
+# ---------- ĐIỀU KHIỂN ĐỘNG CƠ ----------
+def set_motor(back, fwd, pwm, speed):
+    """speed > 0: quay tiến, speed < 0: quay lùi, trong khoảng +-MAX_SPEED."""
+    speed = max(-MAX_SPEED, min(MAX_SPEED, int(speed)))
+    if speed >= 0:
+        back.value(0)
+        fwd.value(1)
+    else:
+        back.value(1)
+        fwd.value(0)
+    pwm.duty(abs(speed))
+
+
+def drive(a, b):
+    """a = tốc độ động cơ A (in1/in2/enA), b = động cơ B (in3/in4/enB)."""
+    set_motor(in1, in2, enA, a)
+    set_motor(in3, in4, enB, b)
+
+
+def stop():
+    in1.value(0)
+    in2.value(0)
+    in3.value(0)
+    in4.value(0)
+    enA.duty(0)
+    enB.duty(0)
+
+
+def pivot(direction, ms):
+    """Quay tại chỗ trong ms mili giây rồi dừng.
+    direction > 0: quay trái, direction < 0: quay phải (cùng quy ước STEER với phần dò line)."""
+    if direction * STEER > 0:
+        drive(TURN_SPEED, -TURN_SPEED)
+    else:
+        drive(-TURN_SPEED, TURN_SPEED)
+    time.sleep_ms(int(ms))
+    stop()
+    time.sleep_ms(120)
+
+
+# ---------- OLED ----------
+oled = None
+
+
+def oled_init():
+    """Khởi tạo OLED SSD1306 trên bus I2C riêng (không ảnh hưởng MPU). Lỗi thì xe vẫn chạy bình thường."""
+    global oled
+    if not USE_OLED:
+        return
+    try:
+        import ssd1306
+    except ImportError:
+        print("OLED: thieu thu vien ssd1306 (Thonny > Tools > Manage packages > micropython-ssd1306)")
+        return
+    try:
+        try:
+            bus = I2C(1, scl=Pin(OLED_SCL), sda=Pin(OLED_SDA), freq=400000)
+        except Exception:
+            from machine import SoftI2C
+            bus = SoftI2C(scl=Pin(OLED_SCL), sda=Pin(OLED_SDA), freq=400000)
+        found = bus.scan()
+        if OLED_ADDR not in found:
+            print("OLED: KHONG thay man hinh! I2C tim thay:", [hex(a) for a in found])
+            return
+        oled = ssd1306.SSD1306_I2C(OLED_W, OLED_H, bus, OLED_ADDR)
+        if OLED_ROTATE:
+            oled.write_cmd(0xA1)    # đảo hướng cột
+            oled.write_cmd(0xC8)    # đảo hướng hàng
+        oled.fill(0)
+        oled.show()
+        print("OLED: OK")
+    except Exception as e:
+        print("OLED: loi khoi tao:", e)
+        oled = None
+
+
+def oled_show(*lines):
+    """Xóa màn hình rồi in từng dòng (chữ 8x8, không dấu). Mỗi lần gọi mất ~25 ms."""
+    if oled is None:
+        return
+    try:
+        oled.fill(0)
+        for i, t in enumerate(lines[:OLED_H // 8]):
+            oled.text(str(t)[:OLED_W // 8], 0, i * 8)
+        oled.show()
+    except Exception:
+        pass
+
+
+def oled_update(error, spd, corr, dist):
+    """Màn hình khi dò line (giống code xeesp_pid_oled): sai số, tốc độ, hiệu chỉnh PID
+    và các ô cảm biến (ô đặc = đang thấy line). Thêm khoảng cách siêu âm phía trước."""
+    if oled is None:
+        return
+    try:
+        oled.fill(0)
+        oled.text("XE DO LINE PID", 0, 0)
+        if error is None:
+            oled.text("MAT LINE - TIM", 0, 12)
+        else:
+            oled.text("Err: {:+.2f}".format(error), 0, 12)
+        oled.text("Spd: {}".format(int(spd)), 0, 24)
+        if dist is not None:
+            oled.text("D:{}".format(int(dist)), 88, 24)
+        oled.text("Cor: {:+d}".format(int(corr)), 0, 36)
+        n = len(SENSORS)
+        step = (OLED_W - 8) // n          # 5 mắt: 24 px/ô, 3 mắt: 40 px/ô
+        w = step - 4
+        for i, sen in enumerate(SENSORS):
+            pos = (n - 1 - i) if OLED_MIRROR_SENSORS else i
+            x = 4 + pos * step
+            if sen.value() == LINE:
+                oled.fill_rect(x, 50, w, 12, 1)
+            else:
+                oled.rect(x, 50, w, 12, 1)
+        oled.show()
+    except Exception:
+        pass
+
+
+# ---------- MPU6050 (GYRO) ----------
+mpu_ok = False
+_i2c = None
+_yaw_axis = 2          # 0=X, 1=Y, 2=Z : trục thẳng đứng (tự nhận khi khởi động)
+_yaw_sign = 1
+_gyro_bias = 0         # giá trị thô của gyro khi đứng yên
+_heading = 0.0         # góc tích lũy (độ). Dương = quay TRÁI (ngược chiều kim đồng hồ)
+_last_gyro_us = 0
+_yaw_rate = 0.0        # độ/giây (dương = đang quay trái)
+
+
+def _s16(hi, lo):
+    v = (hi << 8) | lo
+    return v - 65536 if v >= 32768 else v
+
+
+def mpu_init():
+    """Khởi tạo MPU6050, tự nhận trục dọc, hiệu chuẩn gyro. GIỮ XE ĐỨNG YÊN ~1.5 giây."""
+    global mpu_ok, _i2c, _yaw_axis, _yaw_sign, _gyro_bias, _heading, _last_gyro_us
+    if not USE_MPU:
+        print("MPU: tat (USE_MPU = False)")
+        return
+    try:
+        try:
+            _i2c = I2C(0, scl=Pin(MPU_SCL), sda=Pin(MPU_SDA), freq=400000)
+        except Exception:
+            from machine import SoftI2C
+            _i2c = SoftI2C(scl=Pin(MPU_SCL), sda=Pin(MPU_SDA), freq=400000)
+        found = _i2c.scan()
+        if MPU_ADDR not in found:
+            print("MPU: KHONG thay MPU6050! Thiet bi I2C tim thay:", [hex(a) for a in found])
+            return
+        _i2c.writeto_mem(MPU_ADDR, 0x6B, b"\x00")   # đánh thức (thoát sleep)
+        time.sleep_ms(100)
+        _i2c.writeto_mem(MPU_ADDR, 0x1A, b"\x03")   # lọc thông thấp ~44 Hz
+        _i2c.writeto_mem(MPU_ADDR, 0x1B, b"\x08")   # gyro +-500 độ/giây
+        _i2c.writeto_mem(MPU_ADDR, 0x1C, b"\x00")   # accel +-2g
+        time.sleep_ms(50)
+
+        # 1) Tìm trục thẳng đứng: trục nào đang chịu ~1g
+        sums = [0, 0, 0]
+        n = 50
+        for _ in range(n):
+            b = _i2c.readfrom_mem(MPU_ADDR, 0x3B, 6)
+            for i in range(3):
+                sums[i] += _s16(b[2 * i], b[2 * i + 1])
+            time.sleep_ms(5)
+        avg = [v / n for v in sums]
+        axis = 0
+        for i in (1, 2):
+            if abs(avg[i]) > abs(avg[axis]):
+                axis = i
+        if abs(avg[axis]) < 12000:
+            print("MPU: canh bao - khong thay trong luc ro rang (accel =", avg, ")")
+        _yaw_axis = axis
+        # Trục hướng LÊN (accel > 0) -> quay trái cho gyro dương; hướng xuống thì đảo dấu
+        _yaw_sign = (1 if avg[axis] > 0 else -1) * GYRO_SIGN
+
+        # 2) Hiệu chuẩn độ lệch gyro (xe phải đứng yên)
+        total = 0
+        n = 200
+        for _ in range(n):
+            b = _i2c.readfrom_mem(MPU_ADDR, 0x43 + 2 * _yaw_axis, 2)
+            total += _s16(b[0], b[1])
+            time.sleep_ms(5)
+        _gyro_bias = total / n
+
+        _heading = 0.0
+        _last_gyro_us = time.ticks_us()
+        mpu_ok = True
+        print("MPU: OK | truc dung:", "XYZ"[_yaw_axis], "| dau:", _yaw_sign,
+              "| bias:", round(_gyro_bias, 1))
+    except Exception as e:
+        print("MPU: loi khoi tao:", e)
+        mpu_ok = False
+
+
+def mpu_heading():
+    """Cập nhật và trả về góc hướng hiện tại (độ, dương = đã quay trái).
+    Nếu quá lâu (>100 ms) mới gọi lại thì bỏ qua đoạn đó (tránh tích phân sai).
+    Phải gọi đều đặn trong lúc xe đang quay thì góc mới chính xác."""
+    global _heading, _last_gyro_us, _yaw_rate
+    if not mpu_ok:
+        return 0.0
+    now = time.ticks_us()
+    dt = time.ticks_diff(now, _last_gyro_us) / 1000000
+    _last_gyro_us = now
+    try:
+        b = _i2c.readfrom_mem(MPU_ADDR, 0x43 + 2 * _yaw_axis, 2)
+    except OSError:
+        return _heading
+    rate = (_s16(b[0], b[1]) - _gyro_bias) / GYRO_LSB * _yaw_sign
+    if abs(rate) < GYRO_DEADBAND:
+        rate = 0.0
+    _yaw_rate = rate
+    if 0 < dt < 0.1:
+        _heading += rate * dt
+    return _heading
+
+
+def mpu_settle(ms):
+    """Đứng yên ms mili giây nhưng vẫn cập nhật gyro (đếm nốt phần xe còn trôi)."""
+    end = time.ticks_add(time.ticks_ms(), ms)
+    while time.ticks_diff(end, time.ticks_ms()) > 0:
+        mpu_heading()
+        time.sleep_ms(4)
+
+
+def turn_angle(direction, deg=90):
+    """Quay tại chỗ đúng deg độ bằng gyro. direction > 0: quay trái, < 0: quay phải.
+    Không có MPU thì quay theo thời gian (TURN_90_MS). Trả về góc thực tế đã quay (độ)."""
+    if not mpu_ok:
+        pivot(direction, TURN_90_MS * deg / 90)
+        return deg * (1 if direction > 0 else -1)
+
+    mpu_heading()
+    h0 = _heading
+    goal = (1 if direction > 0 else -1) * deg      # góc cần quay tương đối
+    start = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), start) < TURN_TIMEOUT_MS:
+        err = goal - (mpu_heading() - h0)          # còn thiếu bao nhiêu độ (có dấu)
+        if abs(err) <= TURN_TOL:
+            stop()
+            mpu_settle(120)                        # chờ xe hết trôi rồi kiểm tra lại
+            err = goal - (_heading - h0)
+            if abs(err) <= TURN_TOL:
+                break
+            continue
+        spd = TURN_SPEED if abs(err) > TURN_SLOW_ZONE else TURN_SLOW_SPEED
+        if (1 if err > 0 else -1) * STEER > 0:
+            drive(spd, -spd)
+        else:
+            drive(-spd, spd)
+        time.sleep_ms(2)
+    stop()
+    mpu_settle(100)
+    return _heading - h0
+
+
+def turn90(direction):
+    """Quay 90° (gyro nếu có MPU, không thì theo thời gian)."""
+    return turn_angle(direction, 90)
+
+
+def straight_step(speed, h_ref):
+    """Một bước đi thẳng giữ hướng h_ref (độ). Gọi lặp lại mỗi vài ms."""
+    if not mpu_ok:
+        drive(speed, speed)
+        return
+    err = h_ref - mpu_heading()                    # > 0: xe lệch phải -> cần bẻ trái
+    corr = max(-HEADING_TRIM_MAX, min(HEADING_TRIM_MAX, HEADING_KP * err)) * STEER
+    drive(speed + corr, speed - corr)
+
+
+def straight_for(ms, speed, h_ref):
+    """Đi thẳng giữ hướng trong ms mili giây (xe vẫn chạy khi hàm kết thúc)."""
+    end = time.ticks_add(time.ticks_ms(), int(ms))
+    while time.ticks_diff(end, time.ticks_ms()) > 0:
+        straight_step(speed, h_ref)
+        time.sleep_ms(8)
+
+
+# ---------- SIÊU ÂM ----------
+def read_distance_cm(timeout_us=4000):
+    """Trả về khoảng cách (cm), hoặc None nếu không có tiếng vọng trong timeout.
+    timeout 4000 us ~ 68 cm; 12000 us ~ 2 m."""
+    trig.value(0)
+    time.sleep_us(2)
+    trig.value(1)
+    time.sleep_us(10)
+    trig.value(0)
+    t = time_pulse_us(echo, 1, timeout_us)
+    if t < 0:
+        return None
+    return t * 0.01715
+
+
+def scan_distance():
+    """Đo 3 lần lấy giá trị giữa (chống nhiễu). Không có tiếng vọng = FAR_CM."""
+    vals = []
+    for _ in range(3):
+        d = read_distance_cm(12000)
+        vals.append(FAR_CM if d is None else d)
+        time.sleep_ms(60)
+    vals.sort()
+    return vals[1]
+
+
+def scan_sides():
+    """Servo quay sang phải (0°), trái (180°) đo khoảng cách, rồi về giữa.
+    Trả về (khoảng cách trái, khoảng cách phải)."""
+    servo_move(SERVO_RIGHT, SERVO_TURN_MS)
+    d_right = scan_distance()
+    servo_move(SERVO_LEFT, SERVO_SWEEP_MS)
+    d_left = scan_distance()
+    servo_move(SERVO_CENTER, SERVO_TURN_MS)
+    print("Quet: trai", int(d_left), "cm | phai", int(d_right), "cm")
+    return d_left, d_right
+
+
+# ---------- NÉ VẬT CẢN ----------
+def line_seen():
+    for s in SENSORS:
+        if s.value() == LINE:
+            return True
+    return False
+
+
+def drive_along_obstacle(seen, extra_ms):
+    """Đi thẳng (giữ hướng bằng gyro) trong lúc siêu âm đang nhìn ngang về phía vật cản.
+    Dừng khi vật cản đã lọt ra sau (từng thấy rồi hết thấy), chạy thêm extra_ms
+    cho cả thân xe qua khỏi. seen=True: coi như đang thấy vật cản từ đầu."""
+    mpu_heading()
+    h_ref = _heading
+    straight_step(DETOUR_SPEED, h_ref)
+    start = time.ticks_ms()
+    clear_cnt = 0
+    while time.ticks_diff(time.ticks_ms(), start) < LEG_TIMEOUT_MS:
+        d = read_distance_cm()
+        if d is not None and d < SIDE_SEEN_DIST:
+            seen = True
+            clear_cnt = 0
+        elif seen:
+            clear_cnt += 1
+            if clear_cnt >= 2:      # 2 lần liên tiếp không thấy -> đã qua
+                break
+        straight_for(PING_PERIOD_MS, DETOUR_SPEED, h_ref)
+    straight_for(extra_ms, DETOUR_SPEED, h_ref)     # xe vẫn đang chạy
+    stop()
+    time.sleep_ms(120)
+
+
+def drive_until_line():
+    """Đi thẳng (giữ hướng bằng gyro) cho tới khi có mắt line nào thấy line.
+    Trả về True nếu tìm thấy."""
+    mpu_heading()
+    h_ref = _heading
+    start = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), start) < RETURN_TIMEOUT_MS:
+        if line_seen():
+            stop()
+            time.sleep_ms(100)
+            return True
+        straight_step(DETOUR_SPEED, h_ref)
+        time.sleep_ms(2)
+    stop()
+    return False
+
+
+def realign_on_line(direction):
+    """Quay về hướng cũ (direction > 0: quay trái) cho tới khi mắt giữa thấy line."""
+    if direction * STEER > 0:
+        drive(TURN_SPEED, -TURN_SPEED)
+    else:
+        drive(-TURN_SPEED, TURN_SPEED)
+    time.sleep_ms(int(TURN_90_MS * REALIGN_BLIND))   # quay mù để mắt giữa rời khỏi line
+    start = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), start) < TURN_90_MS * 2:
+        if MID_S.value() == LINE:
+            break
+        time.sleep_ms(2)
+    stop()
+    time.sleep_ms(100)
+
+
+def detour(side):
+    """Đi vòng qua vật cản. side = +1: né sang trái, -1: né sang phải.
+
+    Hình chữ nhật quanh vật cản (ví dụ né sang trái):
+      1. quay trái 90°, đi ngang tới khi qua hết bề rộng vật cản
+      2. quay phải 90° (về hướng cũ), đi thẳng tới khi qua hết chiều dài vật cản
+      3. quay phải 90°, đi ngang về phía line tới khi mắt line thấy line
+      4. quay trái về hướng cũ cho tới khi mắt giữa nằm trên line
+    Trong 1 và 2, servo luôn nhìn về phía vật cản (bên đối diện hướng né)."""
+    toward_obstacle = SERVO_RIGHT if side > 0 else SERVO_LEFT
+    servo_move(toward_obstacle, SERVO_TURN_MS)
+
+    oled_show("NE VAT CAN 1/4", "Di ngang", "qua be rong VC")
+    turn90(side)
+    drive_along_obstacle(True, PASS_EXTRA_MS)
+
+    oled_show("NE VAT CAN 2/4", "Di thang", "qua chieu dai VC")
+    turn90(-side)
+    drive_along_obstacle(False, PASS_EXTRA_MS)
+
+    oled_show("NE VAT CAN 3/4", "Quay lai tim", "line")
+    turn90(-side)
+    servo_write(SERVO_CENTER)       # servo tự về giữa trong lúc xe chạy
+    found = drive_until_line()
+    oled_show("NE VAT CAN 4/4", "Vao lai line" if found else "KHONG THAY LINE")
+    if found:
+        realign_on_line(side)
+    else:
+        print("Khong tim thay line sau khi ne!")
+    servo_move(SERVO_CENTER, 200)
+
+
+def avoid_obstacle():
+    """Gọi khi phát hiện vật cản phía trước. Trả về True nếu đã né, False nếu báo giả."""
+    stop()
+    time.sleep_ms(200)
+    if scan_distance() >= OBSTACLE_DIST + 5:    # đo lại cho chắc, loại báo giả
+        return False
+
+    while True:
+        d_left, d_right = scan_sides()
+        if max(d_left, d_right) >= MIN_SIDE_CLEAR:
+            break
+        # Cả hai bên đều bị chặn: đứng yên chờ, nếu vật cản phía trước đi mất thì thôi
+        print("Hai ben deu bi chan, dang cho...")
+        if scan_distance() >= OBSTACLE_DIST + 5:
+            return False
+        time.sleep_ms(500)
+
+    side = 1 if d_left >= d_right else -1
+    print("Ne sang", "TRAI" if side > 0 else "PHAI")
+    oled_show("PHAT HIEN VAT CAN", "Ne sang " + ("TRAI" if side > 0 else "PHAI"),
+              "T:%scm P:%scm" % (d_left, d_right))
+    detour(side)
+    return True
+
+
+# ---------- ĐỌC SAI SỐ TỪ CẢM BIẾN ----------
+def read_error():
+    """Trả về vị trí line, hoặc None nếu mất line.
+    Dương = line lệch về bên trái, âm = lệch về bên phải, 0 = ở giữa.
+    Mắt giữa thấy line -> luôn trả 0 (chạy thẳng), bất kể mắt trái/phải."""
+    if MID_S.value() == LINE:
+        return 0.0
+    total = 0
+    weighted = 0
+    for s, w in zip(SENSORS, WEIGHTS):
+        if s.value() == LINE:
+            total += 1
+            weighted += w
+    if total == 0:
+        return None
+    return weighted / total
+
+
+# ---------- VÒNG LẶP CHÍNH (DÒ LINE + NÉ VẬT CẢN) ----------
+def run():
+    reset_encoders()
+    integral = 0.0
+    last_error = None    # None = chưa có giá trị trước đó (mới bắt đầu / vừa mất line)
+    d_filt = 0.0
+    last_side = 0        # Phía cuối cùng thấy line: +1 trái, -1 phải, 0 chưa rõ
+    speed_now = SLOW_SPEED   # Tốc độ hiện tại (được tăng/giảm từ từ)
+    last_t = time.ticks_us()
+    last_print = time.ticks_ms()
+    last_ping = time.ticks_ms()
+    hit_count = 0        # Số lần đo liên tiếp thấy vật cản
+    correction = 0
+    last_dist = None     # Khoảng cách phía trước đo gần nhất (để hiện OLED)
+    disp_speed = 0       # Tốc độ hiển thị trên OLED
+    last_oled = time.ticks_ms()
+
+    while True:
+        now = time.ticks_us()
+        dt = time.ticks_diff(now, last_t) / 1000000
+        last_t = now
+        if dt <= 0:
+            dt = 0.001
+
+        # --- KIỂM TRA VẬT CẢN PHÍA TRƯỚC (mỗi PING_PERIOD_MS) ---
+        if time.ticks_diff(time.ticks_ms(), last_ping) >= PING_PERIOD_MS:
+            last_ping = time.ticks_ms()
+            d = read_distance_cm()
+            last_dist = d
+            if d is not None and d < OBSTACLE_DIST:
+                hit_count += 1
+            else:
+                hit_count = 0
+            if hit_count >= 2:       # 2 lần liên tiếp mới tính, tránh nhiễu
+                hit_count = 0
+                avoid_obstacle()
+                # Sau khi né, đặt lại trạng thái PID và encoder để dò line từ đầu
+                reset_encoders()
+                integral = 0.0
+                d_filt = 0.0
+                last_error = None
+                speed_now = SLOW_SPEED
+                last_t = time.ticks_us()
+                last_ping = time.ticks_ms()
+                continue
+
+        error = read_error()
+
+        if error is None:
+            # --- MẤT LINE: quay về phía cuối cùng còn thấy line ---
+            reset_encoders()
+            integral = 0.0
+            d_filt = 0.0
+            last_error = None
+            speed_now = SLOW_SPEED          # tìm lại line xong sẽ tăng tốc lại từ đầu
+            side = last_side * STEER
+            if side > 0:
+                drive(SEARCH_SPEED, -SEARCH_SPEED)
+            elif side < 0:
+                drive(-SEARCH_SPEED, SEARCH_SPEED)
+            else:
+                drive(-SEARCH_SPEED, -SEARCH_SPEED)
+            correction = 0
+            disp_speed = SEARCH_SPEED
+        else:
+            # --- BÁM LINE BẰNG PID ---
+            if error > 0:
+                last_side = 1
+            elif error < 0:
+                last_side = -1
+
+            # Tốc độ mục tiêu: lệch càng nhiều thì càng chậm
+            ratio = min(abs(error) / MAX_ERR, 1.0)
+            target = FAST_SPEED - (FAST_SPEED - SLOW_SPEED) * ratio
+            if target > speed_now:
+                speed_now = min(target, speed_now + ACCEL)   # tăng tốc từ từ
+            else:
+                speed_now = max(target, speed_now - DECEL)   # giảm tốc nhanh
+
+            if error == 0:
+                # --- MẮT GIỮA THẤY LINE: chạy thẳng + dùng encoder cân bằng 2 bánh ---
+                integral = 0.0
+                d_filt = 0.0
+                last_error = 0.0
+                if enc_left > 0 and enc_right > 0:
+                    diff = enc_left - enc_right
+                    trim = max(-ENC_TRIM_MAX, min(ENC_TRIM_MAX, ENC_SYNC_KP * diff))
+                else:
+                    trim = 0
+                correction = -trim
+            else:
+                # --- MẮT GIỮA MẤT LINE: bẻ về phía mắt trái/phải đang thấy line ---
+                reset_encoders()
+                integral += error * dt
+                integral = max(-I_MAX, min(I_MAX, integral))
+
+                if last_error is None:
+                    raw_d = 0.0
+                else:
+                    raw_d = (error - last_error) / dt
+                d_filt = D_FILTER * d_filt + (1 - D_FILTER) * raw_d
+                last_error = error
+
+                correction = (KP * error + KI * integral + KD * d_filt) * STEER
+
+            disp_speed = speed_now
+            # correction > 0: động cơ A nhanh lên, B chậm lại
+            if PIVOT_TURN and error != 0 and abs(error) >= PIVOT_ERR and correction != 0:
+                # Rẽ gắt: bánh ngoài tiến, bánh trong lùi -> xe xoay quanh trục thân
+                if correction > 0:
+                    drive(PIVOT_OUTER, -PIVOT_INNER)
+                else:
+                    drive(-PIVOT_INNER, PIVOT_OUTER)
+            else:
+                drive(speed_now + correction, speed_now - correction)
+
+        if oled is not None and time.ticks_diff(time.ticks_ms(), last_oled) >= OLED_PERIOD_MS:
+            last_oled = time.ticks_ms()
+            oled_update(error, disp_speed, correction, last_dist)
+
+        if DEBUG and time.ticks_diff(time.ticks_ms(), last_print) >= 100:
+            last_print = time.ticks_ms()
+            print("err:", error, "speed:", int(speed_now), "corr:", int(correction),
+                  "enc:", get_encoders())
+
+        time.sleep(LOOP_DELAY)
+
+
+# ---------- CHẾ ĐỘ KIỂM TRA ----------
+def test_sensor():
+    """Xe đứng yên: quét servo 90 -> 0 -> 90 -> 180 -> 90 rồi in cảm biến + encoder."""
+    reset_encoders()
+    for ang in (90, 0, 90, 180, 90):
+        servo_move(ang, SERVO_SWEEP_MS)
+        print("Servo", ang, "do:", scan_distance(), "cm")
+    while True:
+        print("line T-G-P:", LEFT_S.value(), MID_S.value(), RIGHT_S.value(),
+              "| truoc:", read_distance_cm(12000),
+              "| enc T-P:", enc_left, enc_right,
+              "| huong:", round(mpu_heading(), 1))
+        oled_show("TEST SENSOR",
+                  "T:%d G:%d P:%d" % (LEFT_S.value() == LINE, MID_S.value() == LINE,
+                                      RIGHT_S.value() == LINE),
+                  "truoc %scm" % read_distance_cm(12000),
+                  "enc %d/%d" % (enc_left, enc_right),
+                  "huong %.1f" % mpu_heading())
+        time.sleep_ms(300)
+
+
+def test_turn():
+    """Quay trái 90°, nghỉ, quay phải 90°, nghỉ, lặp lại.
+    Có MPU: in góc thực tế đã quay. Không có MPU: chỉnh TURN_90_MS cho đúng 90°."""
+    while True:
+        a = turn90(1)
+        print("quay TRAI, thuc te:", round(a, 1), "do")
+        oled_show("TEST QUAY", "Quay TRAI", "thuc te %.1f do" % a)
+        time.sleep(1)
+        a = turn90(-1)
+        print("quay PHAI, thuc te:", round(a, 1), "do")
+        oled_show("TEST QUAY", "Quay PHAI", "thuc te %.1f do" % a)
+        time.sleep(1)
+
+
+def test_mpu():
+    """Xe đứng yên, in góc hướng. Xoay xe bằng tay:
+      - quay TRÁI -> huong phải TĂNG. Nếu ngược lại: đặt GYRO_SIGN = -1.
+      - để yên 10 giây, huong gần như không đổi (trôi < 1-2 độ là tốt)."""
+    if not mpu_ok:
+        print("MPU khong hoat dong - kiem tra day SCL=18, SDA=19, VCC, GND")
+        oled_show("MPU LOI", "Kiem tra day", "SCL=18 SDA=19")
+        return
+    n = 0
+    while True:
+        h = mpu_heading()
+        print("huong: %7.1f do | toc do quay: %6.1f do/s" % (h, _yaw_rate))
+        n += 1
+        if n % 3 == 0:      # OLED làm mới chậm hơn để gyro đọc kịp
+            oled_show("TEST MPU", "huong %.1f" % h, "quay %.1f d/s" % _yaw_rate,
+                      "truc %s" % "XYZ"[_yaw_axis])
+        time.sleep_ms(30)
+
+
+# ---------- CHẠY ----------
+stop()
+oled_init()
+oled_show("XE DO LINE", "Giu xe dung yen", "Hieu chuan MPU...")
+print("Giu xe dung yen de hieu chuan MPU6050...")
+mpu_init()
+oled_show("XE DO LINE PID", "San sang...", "MPU: " + ("OK" if mpu_ok else "KHONG CO"), "Che do: " + MODE)
+time.sleep_ms(600)
+
+try:
+    if MODE == "TEST_MPU":
+        test_mpu()
+    elif MODE == "TEST_SENSOR":
+        test_sensor()
+    elif MODE == "TEST_TURN":
+        test_turn()
+    else:
+        run()
+finally:
+    stop()          # Nhấn Ctrl+C là xe dừng ngay
+    oled_show("XE DO LINE PID", "DA DUNG")
+    servo_off()     # Nhả servo cho khỏi rung
